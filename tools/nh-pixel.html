@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NH Pixel — редактор текстур</title>
+<style>
+  * { box-sizing: border-box }
+  body {
+    margin: 0 auto; max-width: 1080px; padding: 20px;
+    background: #181c22; color: #e8edf2; font: 16px system-ui, sans-serif;
+  }
+  h1 { margin: 0 0 12px; font-size: 24px }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 }
+  button, select, input {
+    font: inherit; color: inherit; background: #303843;
+    border: 1px solid #66717e; border-radius: 5px; padding: 5px 9px;
+  }
+  button, select, input[type=color] { cursor: pointer }
+  button[aria-pressed=true] { background: #155b68; border-color: #68d7e5 }
+  button:disabled { opacity: .4; cursor: default }
+  input[type=color] { padding: 2px; width: 42px; height: 32px }
+  #filename { width: 165px }
+  main { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 22px; margin: 18px 0 }
+  .checker {
+    background: repeating-conic-gradient(#838991 0% 25%, #a7adb4 0% 50%)
+                0 0 / 16px 16px;
+  }
+  #board { position: relative; width: min(512px, 100%); outline: 1px solid #687581 }
+  canvas { display: block; image-rendering: pixelated }
+  #art { width: 100%; height: auto; touch-action: none; cursor: crosshair }
+  #lines { position: absolute; inset: 0; pointer-events: none;
+    background-image: linear-gradient(to right, #0004 1px, transparent 1px),
+                      linear-gradient(to bottom, #0004 1px, transparent 1px);
+  }
+  #tiles { width: 192px; height: 192px }
+  aside p { margin: 0 0 8px }
+  .swatch { width: 29px; height: 29px; padding: 0 }
+  small, #status { color: #bdc9d4 }
+</style>
+
+<h1>NH Pixel <small>· редактор текстур</small></h1>
+<div class="bar">
+  <label>Новый холст
+    <select id="size">
+      <option>16</option><option>32</option><option>64</option>
+    </select>
+  </label>
+  <button id="fresh">Создать</button>
+  <button id="open">Открыть PNG</button>
+  <input id="file" type="file" accept="image/png" hidden>
+  <input id="filename" value="texture" aria-label="Имя файла">
+  <button id="save">Сохранить PNG</button>
+</div>
+
+<div class="bar" id="tools">
+  <button data-tool="pen">Карандаш B</button>
+  <button data-tool="erase">Ластик E</button>
+  <button data-tool="fill">Заливка G</button>
+  <button data-tool="pick">Пипетка I</button>
+  <label>Цвет <input id="color" type="color" value="#bd764c"></label>
+</div>
+<div id="palette" class="bar"></div>
+<div class="bar">
+  <button id="undo">↶ Отменить</button>
+  <button id="redo">↷ Повторить</button>
+  <label><input id="grid" type="checkbox" checked> Сетка</label>
+</div>
+
+<main>
+  <div id="board" class="checker">
+    <canvas id="art" width="16" height="16"></canvas><div id="lines"></div>
+  </div>
+  <aside>
+    <p>Проверка стыков · 3×3</p>
+    <canvas id="tiles" class="checker" width="48" height="48"></canvas>
+    <p><small>ПКМ — взять цвет с холста</small></p>
+  </aside>
+</main>
+<p id="status" role="status">Новый холст 16×16.</p>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const art = $("art"), ctx = art.getContext("2d", {willReadFrequently: true});
+const tiles = $("tiles"), preview = tiles.getContext("2d");
+const past = [], future = [];
+let tool = "pen", stroke = null, dirty = false;
+
+function say(text) { $("status").textContent = text; }
+function setTool(t) {
+  tool = t;
+  document.querySelectorAll("[data-tool]").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.tool === t)));
+}
+for (const b of document.querySelectorAll("[data-tool]"))
+  b.onclick = () => setTool(b.dataset.tool);
+setTool("pen");
+
+for (const c of ["#242932","#475464","#788794","#b9c4c8","#f0e7cf",
+                 "#694630","#bd764c","#e1a871","#615448","#857969",
+                 "#a79a89","#236472","#5fbfc7","#aa4343","#d6ab43"]) {
+  const b = document.createElement("button");
+  b.className = "swatch"; b.style.background = c; b.title = c;
+  b.setAttribute("aria-label", "Выбрать цвет " + c);
+  b.onclick = () => { $("color").value = c; };
+  $("palette").append(b);
+}
+
+function refresh() {
+  const n = art.width;
+  if (tiles.width !== n * 3) tiles.width = tiles.height = n * 3;
+  preview.clearRect(0, 0, tiles.width, tiles.height);
+  for (let y = 0; y < 3; y++)
+    for (let x = 0; x < 3; x++) preview.drawImage(art, x*n, y*n);
+  $("lines").style.backgroundSize = `${100/n}% ${100/n}%`;
+  $("lines").hidden = !$("grid").checked;
+  $("undo").disabled = !past.length;
+  $("redo").disabled = !future.length;
+}
+$("grid").onchange = refresh;
+const snapshot = () => ctx.getImageData(0, 0, art.width, art.height);
+function checkpoint() {
+  past.push(snapshot());
+  if (past.length > 80) past.shift();
+  future.length = 0;
+  dirty = true;
+}
+function moveHistory(from, to) {
+  if (stroke || !from.length) return;
+  to.push(snapshot());
+  ctx.putImageData(from.pop(), 0, 0);
+  dirty = true; refresh();
+}
+$("undo").onclick = () => moveHistory(past, future);
+$("redo").onclick = () => moveHistory(future, past);
+
+function pos(e) {
+  const r = art.getBoundingClientRect(), n = art.width;
+  const clamp = v => Math.max(0, Math.min(n-1, Math.floor(v)));
+  return [clamp((e.clientX-r.left)*n/r.width),
+          clamp((e.clientY-r.top)*n/r.height)];
+}
+function dot(x, y) {
+  if (tool === "erase") ctx.clearRect(x,y,1,1);
+  else { ctx.fillStyle = $("color").value; ctx.fillRect(x,y,1,1); }
+}
+// Соединяем соседние события мыши, чтобы быстрый штрих не был пунктирным.
+function line(x,y,a,b) {
+  const dx = Math.abs(a-x), dy = -Math.abs(b-y);
+  const sx = x<a ? 1 : -1, sy = y<b ? 1 : -1;
+  let err = dx + dy;
+  while (true) {
+    dot(x,y);
+    if (x===a && y===b) break;
+    const k = 2*err;
+    if (k>=dy) { err+=dy; x+=sx; }
+    if (k<=dx) { err+=dx; y+=sy; }
+  }
+}
+function pick(x,y) {
+  const p = ctx.getImageData(x,y,1,1).data;
+  if (!p[3]) { say("Это прозрачный пиксель. Для прозрачности используй ластик."); return; }
+  $("color").value = "#" + Array.from(p.slice(0,3),
+    v => v.toString(16).padStart(2,"0")).join("");
+  say("Выбран цвет " + $("color").value);
+}
+function fill(x,y) {
+  const img = snapshot(), d = img.data, n = art.width, first = y*n+x;
+  const old = d.slice(first*4, first*4+4);
+  const rgb = parseInt($("color").value.slice(1),16);
+  const next = [rgb>>16, (rgb>>8)&255, rgb&255, 255];
+  if (next.every((v,i) => v===old[i])) return;
+  checkpoint();
+  const todo = [first];
+  while (todo.length) {
+    const p = todo.pop(), i = p*4;
+    if (!old.every((v,k) => d[i+k]===v)) continue;
+    d.set(next,i);
+    if (p%n>0) todo.push(p-1);
+    if (p%n<n-1) todo.push(p+1);
+    if (p>=n) todo.push(p-n);
+    if (p<n*(n-1)) todo.push(p+n);
+  }
+  ctx.putImageData(img,0,0); refresh();
+}
+
+art.oncontextmenu = e => e.preventDefault();
+art.onpointerdown = e => {
+  if (stroke || ![0,2].includes(e.button)) return;
+  const [x,y] = pos(e);
+  if (e.button===2 || tool==="pick") { pick(x,y); return; }
+  if (tool==="fill") { fill(x,y); return; }
+  art.setPointerCapture(e.pointerId);
+  checkpoint(); stroke = {id:e.pointerId,x,y};
+  dot(x,y); refresh();
+};
+art.onpointermove = e => {
+  if (!stroke || e.pointerId!==stroke.id) return;
+  const [x,y] = pos(e);
+  line(stroke.x,stroke.y,x,y);
+  stroke.x=x; stroke.y=y; refresh();
+};
+art.onpointerup = art.onpointercancel = art.onlostpointercapture = e => {
+  if (stroke && e.pointerId===stroke.id) stroke=null;
+};
+
+function canReplace() {
+  return !dirty || confirm("Заменить рисунок? Несохранённые изменения будут потеряны.");
+}
+function reset(n) {
+  art.width = art.height = n;
+  $("size").value = String(n);
+  past.length = future.length = 0; dirty = false; stroke = null;
+}
+$("fresh").onclick = () => {
+  if (!canReplace()) return;
+  reset(Number($("size").value)); $("filename").value = "texture";
+  refresh(); say(`Создан прозрачный холст ${art.width}×${art.height}.`);
+};
+$("open").onclick = () => $("file").click();
+$("file").onchange = async () => {
+  const file = $("file").files[0]; $("file").value = "";
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image(); img.src = url; await img.decode();
+    if (img.width!==img.height || ![16,32,64].includes(img.width)) {
+      say("Нужна квадратная текстура 16×16, 32×32 или 64×64. Рисунок не изменён.");
+      return;
+    }
+    if (!canReplace()) return;
+    reset(img.width); ctx.drawImage(img,0,0);
+    $("filename").value = file.name.replace(/\.png$/i,"");
+    refresh(); say("Открыт файл: " + file.name);
+  } catch { say("Не удалось прочитать изображение. Текущий рисунок сохранён на холсте."); }
+  finally { URL.revokeObjectURL(url); }
+};
+$("save").onclick = () => {
+  const name = $("filename").value.trim().replace(/\.png$/i,"");
+  if (!/^[a-z0-9_-]+$/.test(name)) {
+    say("Для Minecraft используй имя из латинских строчных букв, цифр, _ или -.");
+    $("filename").focus(); return;
+  }
+  art.toBlob(blob => {
+    if (!blob) { say("Не удалось создать PNG."); return; }
+    const url = URL.createObjectURL(blob), a = document.createElement("a");
+    a.href=url; a.download=name+".png"; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    dirty=false; say(`Отправлен на скачивание: ${a.download} (${art.width}×${art.height}).`);
+  }, "image/png");
+};
+document.addEventListener("keydown", e => {
+  if (["INPUT","SELECT","TEXTAREA"].includes(e.target.tagName) || stroke) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.code==="KeyZ") {
+    e.preventDefault(); (e.shiftKey ? $("redo") : $("undo")).click();
+  } else if (mod && e.code==="KeyY") {
+    e.preventDefault(); $("redo").click();
+  } else if (mod && e.code==="KeyS") {
+    e.preventDefault(); $("save").click();
+  } else if (!mod) {
+    const t = {KeyB:"pen",KeyE:"erase",KeyG:"fill",KeyI:"pick"}[e.code];
+    if (t) setTool(t);
+  }
+});
+window.addEventListener("beforeunload", e => {
+  if (dirty) { e.preventDefault(); e.returnValue = ""; }
+});
+refresh();
+</script>
+</html>
